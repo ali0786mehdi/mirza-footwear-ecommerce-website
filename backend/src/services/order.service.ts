@@ -174,9 +174,8 @@ export const createOrderService = async (
   }));
 
   // ── STEP 9: Deduct stock for each item ────────────────────────
-  // Using $inc with negative value is atomic —
-  // MongoDB handles concurrent orders correctly
-  // We use Promise.all to run all deductions in parallel
+  // Each increment is atomic, but the earlier stock check and these writes
+  // are separate operations. Concurrent checkouts can still race.
   await Promise.all(
     cart.items.map((item) =>
       Product.findOneAndUpdate(
@@ -204,7 +203,7 @@ export const createOrderService = async (
     totalAmount,
     couponCode: validatedCouponCode,
     paymentMethod,
-    paymentStatus: paymentMethod === "cod" ? "pending" : "pending",
+    paymentStatus: "pending",
     orderStatus: "pending",
     notes,
   });
@@ -395,7 +394,7 @@ export const updateOrderStatusService = async (
   // Set deliveredAt timestamp when marked as delivered
   if (orderStatus === "delivered") {
     order.deliveredAt = new Date();
-    order.paymentStatus = "paid"; // mark as paid on delivery for COD
+    if (order.paymentMethod === "cod") order.paymentStatus = "paid";
   }
 
   // Set tracking number if provided

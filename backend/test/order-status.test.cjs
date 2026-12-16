@@ -1,0 +1,27 @@
+// Run after npm run build. No database or payment credentials are needed.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const Order = require('../dist/models/Order.model').default;
+const { updateOrderStatusService } = require('../dist/services/order.service');
+
+for (const method of ['cod', 'upi', 'card', 'netbanking']) {
+  test('delivery with ' + method + ' only records cash collected on delivery', async (t) => {
+    const order = {
+      paymentMethod: method, paymentStatus: 'pending', orderStatus: 'shipped',
+      save: t.mock.fn(async () => {}),
+    };
+    t.mock.method(Order, 'findById', async () => order);
+    const result = await updateOrderStatusService('sample', 'delivered');
+    assert.equal(result.orderStatus, 'delivered');
+    assert.ok(result.deliveredAt instanceof Date);
+    assert.equal(result.paymentStatus, method === 'cod' ? 'paid' : 'pending');
+    assert.equal(order.save.mock.callCount(), 1);
+  });
+}
+
+test('repeated delivery is rejected without saving', async (t) => {
+  const order = { orderStatus: 'delivered', save: t.mock.fn() };
+  t.mock.method(Order, 'findById', async () => order);
+  await assert.rejects(updateOrderStatusService('sample', 'delivered'), { statusCode: 400 });
+  assert.equal(order.save.mock.callCount(), 0);
+});

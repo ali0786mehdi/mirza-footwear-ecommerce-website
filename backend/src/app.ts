@@ -22,12 +22,6 @@ import cartRoutes from "./routes/cart.routes";
 import orderRoutes from "./routes/order.routes";
 
 const app: Application = express();
-console.log("APP.TS IS LOADING");
-// TEMPORARY DEBUG — remove after fixing
-app.use((req, _res, next) => {
-  console.log(`>>> ${req.method} ${req.originalUrl}`);
-  next();
-});
 
 // ─── Security middleware ──────────────────────────────────────────
 app.use(helmet());
@@ -52,15 +46,13 @@ app.use("/api/v1/auth", authRoutes);
 app.use("/api/v1/products", productRoutes);
 app.use("/api/v1/categories", categoryRoutes);
 app.use("/api/v1/cart", cartRoutes);
-console.log("REGISTERING ORDER ROUTES:", typeof orderRoutes);
 app.use("/api/v1/orders", orderRoutes);
 
-// ─── 404 handler ──────────────────────────────────────────────────
-// ─── 404 handler ──────────────────────────────────────────────────
+// Unmatched routes
 app.use((_req: Request, res: Response) => {
   res.status(404).json({
     success: false,
-    message: "GHOST BUSTED 404: Mirza API could not find this!", // <-- CHANGE THIS LINE
+    message: "Route not found",
   });
 });
 
