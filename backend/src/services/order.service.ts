@@ -3,7 +3,6 @@ import Order, { IOrder, OrderStatus } from "../models/Order.model";
 import Cart from "../models/Cart.model";
 import Product from "../models/Product.model";
 import Coupon from "../models/Coupon.model";
-import { clearCartService } from "./cart.service";
 import { CreateOrderInput } from "../validators/order.validator";
 
 // ─── Reusable error creator ────────────────────────────────────────
@@ -18,97 +17,76 @@ const GST_RATE = 0.18;              // 18% GST
 const FREE_SHIPPING_THRESHOLD = 999; // free shipping above ₹999
 const SHIPPING_CHARGE = 99;          // ₹99 below threshold
 
-// ─── CREATE ORDER ─────────────────────────────────────────────────
-export const createOrderService = async (
-  userId: string,
-  data: CreateOrderInput
-): Promise<IOrder> => {
-  const { shippingAddress, paymentMethod, couponCode, notes } = data;
-
-  // ── STEP 1: Fetch user's cart ──────────────────────────────────
-  const cart = await Cart.findOne({ user: userId }).populate(
-    "items.product"
-  );
-
-  if (!cart || cart.items.length === 0) {
-    throw createError(
-      "Your cart is empty. Add items before placing an order",
-      400
-    );
-  }
-
-  // ── STEP 2: Validate ALL products and stock BEFORE touching DB ──
-  // We check everything first. If size 9 is out of stock,
-  // we do NOT deduct size 8 stock. All or nothing.
-  const validationErrors: string[] = [];
-
-  for (const cartItem of cart.items) {
-    const product = await Product.findById(cartItem.product);
-
-    if (!product) {
-      validationErrors.push(
-        `Product "${cartItem.name}" is no longer available`
-      );
-      continue;
+// Keep all operations in the same session and run them sequentially. On a
+// write conflict the driver can repeat the entire callback with a fresh snapshot.
+async function inTransaction<T>(
+  work: (session: mongoose.ClientSession) => Promise<T>
+): Promise<T> {
+  try {
+    return await mongoose.connection.transaction(work);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 20) {
+      throw createError("Orders require a MongoDB replica set or sharded cluster", 503);
     }
-
-    if (!product.isActive) {
-      validationErrors.push(
-        `Product "${product.name}" has been discontinued`
-      );
-      continue;
-    }
-
-    const sizeEntry = product.sizes.find((s) => s.size === cartItem.size);
-
-    if (!sizeEntry) {
-      validationErrors.push(
-        `Size ${cartItem.size} is no longer available for "${product.name}"`
-      );
-      continue;
-    }
-
-    if (sizeEntry.stock < cartItem.quantity) {
-      validationErrors.push(
-        `Only ${sizeEntry.stock} pairs available in size ${cartItem.size} for "${product.name}". You requested ${cartItem.quantity}`
-      );
-    }
-  }
-
-  // If any validation failed, throw ALL errors at once
-  // Customer sees all problems in one response, not one at a time
-  if (validationErrors.length > 0) {
-    const error = new Error(validationErrors.join(" | ")) as Error & {
-      statusCode: number;
-    };
-    error.statusCode = 400;
     throw error;
   }
+}
 
-  // ── STEP 3: Calculate itemsTotal ──────────────────────────────
+async function changeStock(
+  items: ReadonlyArray<{ product: mongoose.Types.ObjectId; size: number; quantity: number }>,
+  direction: "reserve" | "restore",
+  session: mongoose.ClientSession
+): Promise<void> {
+  for (const item of items) {
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) {
+      throw createError("Invalid item quantity", 400);
+    }
+    const product = await Product.findById(item.product).session(session);
+    if (!product || (direction === "reserve" && !product.isActive)) {
+      throw createError("Product unavailable", 409);
+    }
+    const entry = product.sizes.find((size) => size.size === item.size);
+    if (!entry || (direction === "reserve" && entry.stock < item.quantity)) {
+      throw createError(`Insufficient inventory for ${product.name}, size ${item.size}`, 409);
+    }
+    entry.stock += direction === "reserve" ? -item.quantity : item.quantity;
+    // The product's save hook recomputes totalStock from every size.
+    await product.save({ session });
+  }
+}
+
+export const createOrderService = (
+  userId: string,
+  data: CreateOrderInput
+): Promise<IOrder> => inTransaction(async (session) => {
+  const { shippingAddress, paymentMethod, couponCode, notes } = data;
+  const cart = await Cart.findOne({ user: userId }).session(session);
+  if (!cart || !cart.items.length) {
+    throw createError("Your cart is empty. Add items before placing an order", 400);
+  }
+
+  await changeStock(cart.items, "reserve", session);
+
   // Use the price stored in cart (snapshot) not current product price
   const itemsTotal = cart.items.reduce(
     (sum, item) => sum + item.price * item.quantity,
     0
   );
 
-  // ── STEP 4: Calculate shipping charge ────────────────────────
   const shippingCharge = itemsTotal >= FREE_SHIPPING_THRESHOLD
     ? 0
     : SHIPPING_CHARGE;
 
-  // ── STEP 5: Calculate GST tax ─────────────────────────────────
   // GST is applied on itemsTotal only, not on shipping
   const taxAmount = Math.round(itemsTotal * GST_RATE);
 
-  // ── STEP 6: Validate and apply coupon if provided ─────────────
   let discountAmount = 0;
   let validatedCouponCode: string | undefined;
 
   if (couponCode) {
     const coupon = await Coupon.findOne({
       code: couponCode.toUpperCase(),
-    });
+    }).session(session);
 
     if (!coupon) {
       throw createError(`Coupon "${couponCode}" does not exist`, 404);
@@ -153,14 +131,14 @@ export const createOrderService = async (
       discountAmount = itemsTotal;
     }
 
+    coupon.usedCount += 1;
+    await coupon.save({ session });
     validatedCouponCode = coupon.code;
   }
 
-  // ── STEP 7: Calculate final totalAmount ───────────────────────
   const totalAmount =
     itemsTotal + shippingCharge + taxAmount - discountAmount;
 
-  // ── STEP 8: Build order items as snapshots ────────────────────
   // We copy name, image, price FROM the cart snapshot
   // This means even if product is deleted later,
   // the order still shows what was ordered
@@ -173,27 +151,8 @@ export const createOrderService = async (
     price: item.price,
   }));
 
-  // ── STEP 9: Deduct stock for each item ────────────────────────
-  // Each increment is atomic, but the earlier stock check and these writes
-  // are separate operations. Concurrent checkouts can still race.
-  await Promise.all(
-    cart.items.map((item) =>
-      Product.findOneAndUpdate(
-        {
-          _id: item.product,
-          "sizes.size": item.size,
-        },
-        {
-          $inc: { "sizes.$.stock": -item.quantity },
-        }
-      )
-    )
-  );
-
-  // ── STEP 10: Create the order ─────────────────────────────────
-  // orderNumber is auto-generated in Order.model.ts validation hook
-  const order = await Order.create({
-    user: new mongoose.Types.ObjectId(userId),
+  const order = new Order({
+    user: cart.user,
     items: orderItems,
     shippingAddress,
     itemsTotal,
@@ -207,22 +166,11 @@ export const createOrderService = async (
     orderStatus: "pending",
     notes,
   });
-
-  // ── STEP 11: Increment coupon usage count ─────────────────────
-  // Only done AFTER order is created successfully
-  if (validatedCouponCode) {
-    await Coupon.findOneAndUpdate(
-      { code: validatedCouponCode },
-      { $inc: { usedCount: 1 } }
-    );
-  }
-
-  // ── STEP 12: Clear the cart ───────────────────────────────────
-  // Only done AFTER order is created successfully
-  await clearCartService(userId);
-
+  await order.save({ session });
+  cart.items = [];
+  await cart.save({ session });
   return order;
-};
+});
 
 // ─── GET MY ORDERS (customer) ─────────────────────────────────────
 export const getMyOrdersService = async (
@@ -278,11 +226,11 @@ export const getOrderByIdService = async (
 // ─── CANCEL ORDER (customer) ──────────────────────────────────────
 // Customer can only cancel if order is still pending or confirmed
 // Once processing/shipped, cancellation must go through admin
-export const cancelOrderService = async (
+export const cancelOrderService = (
   orderId: string,
   userId: string
-): Promise<IOrder> => {
-  const order = await Order.findById(orderId);
+): Promise<IOrder> => inTransaction(async (session) => {
+  const order = await Order.findById(orderId).session(session);
 
   if (!order) {
     throw createError("Order not found", 404);
@@ -300,26 +248,12 @@ export const cancelOrderService = async (
     );
   }
 
-  // Restore stock for each item when order is cancelled
-  await Promise.all(
-    order.items.map((item) =>
-      Product.findOneAndUpdate(
-        {
-          _id: item.product,
-          "sizes.size": item.size,
-        },
-        {
-          $inc: { "sizes.$.stock": item.quantity }, // add back
-        }
-      )
-    )
-  );
-
+  await changeStock(order.items, "restore", session);
   order.orderStatus = "cancelled";
-  await order.save();
+  await order.save({ session });
 
   return order;
-};
+});
 
 // ─── GET ALL ORDERS (admin) ───────────────────────────────────────
 export const getAllOrdersService = async (
@@ -358,12 +292,12 @@ export const getAllOrdersService = async (
 };
 
 // ─── UPDATE ORDER STATUS (admin) ──────────────────────────────────
-export const updateOrderStatusService = async (
+export const updateOrderStatusService = (
   orderId: string,
   orderStatus: OrderStatus,
   trackingNumber?: string
-): Promise<IOrder> => {
-  const order = await Order.findById(orderId);
+): Promise<IOrder> => inTransaction(async (session) => {
+  const order = await Order.findById(orderId).session(session);
 
   if (!order) {
     throw createError("Order not found", 404);
@@ -402,21 +336,13 @@ export const updateOrderStatusService = async (
     order.trackingNumber = trackingNumber;
   }
 
-  // Restore stock if order is cancelled by admin
   if (orderStatus === "cancelled") {
-    await Promise.all(
-      order.items.map((item) =>
-        Product.findOneAndUpdate(
-          { _id: item.product, "sizes.size": item.size },
-          { $inc: { "sizes.$.stock": item.quantity } }
-        )
-      )
-    );
+    await changeStock(order.items, "restore", session);
   }
 
-  await order.save();
+  await order.save({ session });
   return order;
-};
+});
 
 // ─── GET ORDER STATS (admin dashboard) ───────────────────────────
 export const getOrderStatsService = async (): Promise<{
