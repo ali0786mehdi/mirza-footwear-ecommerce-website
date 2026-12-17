@@ -32,7 +32,7 @@ export type PaymentStatus = "pending" | "paid" | "failed" | "refunded";
 
 export interface IOrder extends Document {
   user: mongoose.Types.ObjectId;
-  orderNumber: string;         // human-readable e.g. MF-2026-00042
+  orderNumber: string;
   items: IOrderItem[];
   shippingAddress: IShippingAddress;
   itemsTotal: number;
@@ -112,13 +112,11 @@ const OrderSchema = new Schema<IOrder>(
   { timestamps: true }
 );
 
-// ─── Auto-generate order number before first save ─────────────────
-// Format: MF-2026-00042
-OrderSchema.pre("save", async function () {
-  if (this.isNew) {
-    const count = await mongoose.model("Order").countDocuments();
-    const year = new Date().getFullYear();
-    this.orderNumber = `MF-${year}-${String(count + 1).padStart(5, "0")}`;
+// Two checkouts can see the same document count. Use the ID already assigned
+// to this order so retries on the same document keep the same reference.
+OrderSchema.pre("validate", function () {
+  if (this.isNew && !this.orderNumber) {
+    this.orderNumber = `MF-${new Date().getFullYear()}-${String(this._id).toUpperCase()}`;
   }
 });
 

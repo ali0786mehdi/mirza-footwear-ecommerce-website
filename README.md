@@ -22,10 +22,10 @@ Set `MONGO_URI` and a private `JWT_SECRET` in `.env`. See [configuration](backen
 
 ## Check the delivery rules
 
-Run `npm test` from `backend/`. This builds the TypeScript code and runs [five order status tests](backend/test/order-status.test.cjs) using a mocked database lookup. They cover all four payment methods and a repeated delivery.
+Run `npm test` from `backend/`. This builds the TypeScript code and runs [order tests](backend/test/order-status.test.cjs) using a mocked database lookup. They cover all four payment methods, a repeated delivery and order references. New references use the year and the order’s MongoDB ID. Existing numbers stay unchanged.
 
 ## Remaining work
 
-Stock checks and writes are separate, so concurrent checkouts can oversell. Order numbers also depend on a document count. Before accepting real orders, test two buyers checking out the last pair, make the stock and order writes transactional, and verify payments independently.
+Stock checks and writes are separate, so concurrent checkouts can oversell. Before accepting real orders, test two buyers checking out the last pair, make the stock and order writes transactional, and verify payments independently.
 
 [Earlier development notes](https://github.com/ali0786mehdi/mirza-footwear-ecommerce-website/blob/451ad0b883af5a54274e635f35feb8e4fda4910a/README.md) include planned integrations. Use the mounted routes above for the current API.

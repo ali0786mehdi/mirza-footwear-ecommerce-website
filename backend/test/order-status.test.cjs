@@ -25,3 +25,22 @@ test('repeated delivery is rejected without saving', async (t) => {
   await assert.rejects(updateOrderStatusService('sample', 'delivered'), { statusCode: 400 });
   assert.equal(order.save.mock.callCount(), 0);
 });
+
+
+test('new orders get distinct references before any database writes', async () => {
+  const a = new Order();
+  const b = new Order();
+  // Limit validation to the reference. These documents are never saved.
+  await Promise.all([a.validate(['orderNumber']), b.validate(['orderNumber'])]);
+  assert.match(a.orderNumber, /^MF-\d{4}-[A-F0-9]{24}$/);
+  assert.notEqual(a.orderNumber, b.orderNumber);
+  const original = a.orderNumber;
+  await a.validate(['orderNumber']);
+  assert.equal(a.orderNumber, original);
+});
+
+test('keeps existing order references', async () => {
+  const order = new Order({ orderNumber: 'MF-2026-00042' });
+  await order.validate(['orderNumber']);
+  assert.equal(order.orderNumber, 'MF-2026-00042');
+});

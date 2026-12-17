@@ -191,7 +191,7 @@ export const createOrderService = async (
   );
 
   // ── STEP 10: Create the order ─────────────────────────────────
-  // orderNumber is auto-generated in Order.model.ts pre-save hook
+  // orderNumber is auto-generated in Order.model.ts validation hook
   const order = await Order.create({
     user: new mongoose.Types.ObjectId(userId),
     items: orderItems,
