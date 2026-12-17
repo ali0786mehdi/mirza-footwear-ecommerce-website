@@ -1,8 +1,20 @@
 // Run after npm run build. No database or payment credentials are needed.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
 const Order = require('../dist/models/Order.model').default;
 const { updateOrderStatusService } = require('../dist/services/order.service');
+
+function mockOrder(t, order) {
+  const session = {};
+  t.mock.method(mongoose.connection, 'transaction', work => work(session));
+  t.mock.method(Order, 'findById', () => ({
+    session: async actual => {
+      assert.equal(actual, session);
+      return order;
+    },
+  }));
+}
 
 for (const method of ['cod', 'upi', 'card', 'netbanking']) {
   test('delivery with ' + method + ' only records cash collected on delivery', async (t) => {
@@ -10,7 +22,7 @@ for (const method of ['cod', 'upi', 'card', 'netbanking']) {
       paymentMethod: method, paymentStatus: 'pending', orderStatus: 'shipped',
       save: t.mock.fn(async () => {}),
     };
-    t.mock.method(Order, 'findById', async () => order);
+    mockOrder(t, order);
     const result = await updateOrderStatusService('sample', 'delivered');
     assert.equal(result.orderStatus, 'delivered');
     assert.ok(result.deliveredAt instanceof Date);
@@ -21,7 +33,7 @@ for (const method of ['cod', 'upi', 'card', 'netbanking']) {
 
 test('repeated delivery is rejected without saving', async (t) => {
   const order = { orderStatus: 'delivered', save: t.mock.fn() };
-  t.mock.method(Order, 'findById', async () => order);
+  mockOrder(t, order);
   await assert.rejects(updateOrderStatusService('sample', 'delivered'), { statusCode: 400 });
   assert.equal(order.save.mock.callCount(), 0);
 });

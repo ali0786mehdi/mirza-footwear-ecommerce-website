@@ -10,7 +10,7 @@ An Express and TypeScript backend for a footwear catalogue. The main exercise is
 
 ## Run locally
 
-Use Node.js 22 or later, npm and a development MongoDB database.
+Use Node.js 22 or later, npm and a development MongoDB replica set or sharded cluster. Checkout and order status changes require transactions. A standalone MongoDB server cannot run these operations.
 
 ```sh
 cd backend
@@ -24,8 +24,16 @@ Set `MONGO_URI` and a private `JWT_SECRET` in `.env`. See [configuration](backen
 
 Run `npm test` from `backend/`. This builds the TypeScript code and runs [order tests](backend/test/order-status.test.cjs) using a mocked database lookup. They cover all four payment methods, a repeated delivery and order references. New references use the year and the order’s MongoDB ID. Existing numbers stay unchanged.
 
+## Checkout consistency
+
+Checkout reserves each requested size, applies the coupon, inserts the order and clears the cart in one MongoDB transaction. A failed write rolls back the other changes. Cancellation restores stock and updates the order in one transaction. The product save hook recomputes total stock. Cancellations keep the existing coupon usage policy.
+
+Run `bash verify-checkout.sh` from `backend/` after `npm ci` with Docker running and port 27017 free. The script builds the service, runs unit tests and starts a temporary single-member replica set on loopback. The [integration tests](backend/test/checkout.integration.cjs) use a randomly named database and never read the application database URI.
+
+The tests cover competing buyers, duplicate checkout, a failed cart write, a single-use coupon and concurrent cancellation. A single-member replica set tests transaction behavior. It cannot demonstrate recovery after losing a database node.
+
 ## Remaining work
 
-Stock checks and writes are separate, so concurrent checkouts can oversell. Before accepting real orders, test two buyers checking out the last pair, make the stock and order writes transactional, and verify payments independently.
+Verify payments independently before accepting real orders. A request retried after a customer refills their cart still needs a checkout idempotency key.
 
 [Earlier development notes](https://github.com/ali0786mehdi/mirza-footwear-ecommerce-website/blob/451ad0b883af5a54274e635f35feb8e4fda4910a/README.md) include planned integrations. Use the mounted routes above for the current API.
