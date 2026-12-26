@@ -1,6 +1,7 @@
 import Cart, { ICart } from "../models/Cart.model";
 import Product from "../models/Product.model";
 import mongoose from "mongoose";
+import { MAX_CART_QUANTITY, isValidCartQuantity } from "../utils/cartQuantity";
 
 // ─── Helper: build a consistent AppError ──────────────────────────
 const createError = (message: string, statusCode: number): Error => {
@@ -33,6 +34,9 @@ export const addToCartService = async (
   data: { productId: string; size: number; quantity: number }
 ): Promise<ICart> => {
   const { productId, size, quantity } = data;
+  if (!isValidCartQuantity(quantity)) {
+    throw createError(`Quantity must be a whole number between 1 and ${MAX_CART_QUANTITY}`, 400);
+  }
 
   // ── 1. Validate product exists and is active ───────────────────
   const product = await Product.findById(productId);
@@ -87,6 +91,9 @@ export const addToCartService = async (
     // Item already exists — update quantity
     const existingItem = cart.items[existingItemIndex];
     const newQuantity = existingItem.quantity + quantity;
+    if (!isValidCartQuantity(newQuantity)) {
+      throw createError(`Cannot have more than ${MAX_CART_QUANTITY} pairs of the same item`, 400);
+    }
 
     // Check stock for the combined quantity
     if (sizeEntry.stock < newQuantity) {
@@ -131,6 +138,9 @@ export const updateCartItemService = async (
   itemId: string,
   quantity: number
 ): Promise<ICart> => {
+  if (!isValidCartQuantity(quantity)) {
+    throw createError(`Quantity must be a whole number between 1 and ${MAX_CART_QUANTITY}`, 400);
+  }
   const cart = await Cart.findOne({ user: userId });
 
   if (!cart) {
@@ -153,6 +163,10 @@ export const updateCartItemService = async (
   const product = await Product.findById(cartItem.product);
   if (!product) {
     throw createError("Product no longer exists", 404);
+  }
+
+  if (!product.isActive) {
+    throw createError("This product is no longer available", 400);
   }
 
   const sizeEntry = product.sizes.find((s) => s.size === cartItem.size);
