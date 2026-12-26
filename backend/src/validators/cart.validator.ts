@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_CART_QUANTITY } from "../utils/cartQuantity";
 
 export const addToCartSchema = z.object({
   body: z.object({
@@ -14,8 +15,9 @@ export const addToCartSchema = z.object({
 
     quantity: z
       .number()
+      .int("Quantity must be a whole number of pairs")
       .min(1, "Quantity must be at least 1")
-      .max(10, "Cannot add more than 10 of the same item")
+      .max(MAX_CART_QUANTITY, "Cannot add more than 10 of the same item")
       .default(1),
   }),
 });
@@ -24,8 +26,9 @@ export const updateCartItemSchema = z.object({
   body: z.object({
     quantity: z
       .number()
+      .int("Quantity must be a whole number of pairs")
       .min(1, "Quantity must be at least 1")
-      .max(10, "Cannot have more than 10 of the same item"),
+      .max(MAX_CART_QUANTITY, "Cannot have more than 10 of the same item"),
   }),
 });
 

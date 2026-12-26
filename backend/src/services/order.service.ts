@@ -5,6 +5,7 @@ import Product from "../models/Product.model";
 import Coupon from "../models/Coupon.model";
 import { clearCartService } from "./cart.service";
 import { CreateOrderInput } from "../validators/order.validator";
+import { MAX_CART_QUANTITY, isValidCartQuantity } from "../utils/cartQuantity";
 
 // ─── Reusable error creator ────────────────────────────────────────
 const createError = (message: string, statusCode: number): Error => {
@@ -43,6 +44,12 @@ export const createOrderService = async (
   const validationErrors: string[] = [];
 
   for (const cartItem of cart.items) {
+    if (!isValidCartQuantity(cartItem.quantity)) {
+      validationErrors.push(
+        `Product "${cartItem.name}" must have a whole-number quantity between 1 and ${MAX_CART_QUANTITY}`
+      );
+      continue;
+    }
     const product = await Product.findById(cartItem.product);
 
     if (!product) {
