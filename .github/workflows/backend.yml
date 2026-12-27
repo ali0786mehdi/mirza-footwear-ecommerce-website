@@ -21,3 +21,28 @@ jobs:
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
       - run: npm test
+      - name: Start disposable MongoDB replica set
+        run: |
+          docker run -d --name mirza-test-mongo -p 127.0.0.1:27017:27017 mongo:7.0.24 --replSet rs0 --bind_ip_all
+          for attempt in {1..60}; do
+            if docker exec mirza-test-mongo mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' 2>/dev/null | grep -qx 1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec mirza-test-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
+          for attempt in {1..60}; do
+            if docker exec mirza-test-mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' 2>/dev/null | grep -qx true; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs mirza-test-mongo
+          exit 1
+      - name: Integration tests against real MongoDB transactions
+        env:
+          MONGO_TEST_URI: mongodb://127.0.0.1:27017/?replicaSet=rs0
+        run: npm run test:integration
+      - name: Remove disposable test database
+        if: always()
+        run: docker rm -f mirza-test-mongo || true

@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
 const Cart = require('../dist/models/Cart.model').default;
 const Product = require('../dist/models/Product.model').default;
 const { addToCartService, updateCartItemService } = require('../dist/services/cart.service');
@@ -59,12 +60,23 @@ test('service rejects invalid quantities even without HTTP validation', async t 
 
 test('checkout rejects a legacy cart with an invalid pair quantity before stock writes', async t => {
   const { createOrderService } = require('../dist/services/order.service');
+  t.mock.method(mongoose.connection, 'transaction', async fn => fn({}));
   t.mock.method(Cart, 'findOne', () => ({
-    populate: async () => ({ items: [{ product: productId, size: 8, name: 'Sample', quantity: 1.5 }] }),
+    session: async () => ({ items: [{ product: productId, size: 8, name: 'Sample', quantity: 1.5 }] }),
   }));
   const productRead = t.mock.method(Product, 'findById', async () => null);
-  const stockWrite = t.mock.method(Product, 'findOneAndUpdate', async () => null);
+  const stockWrite = t.mock.method(Product, 'updateOne', async () => null);
   await assert.rejects(createOrderService(userId, { paymentMethod: 'cod' }), { statusCode: 400 });
   assert.equal(productRead.mock.callCount(), 0);
   assert.equal(stockWrite.mock.callCount(), 0);
+});
+
+test('standalone MongoDB fails closed without attempting a nontransactional checkout', async t => {
+  const { createOrderService } = require('../dist/services/order.service');
+  t.mock.method(mongoose.connection, 'transaction', async () => {
+    throw Object.assign(new Error('Transaction numbers require a replica set'), { code: 20 });
+  });
+  const cartLookup = t.mock.method(Cart, 'findOne', () => { throw new Error('must not run'); });
+  await assert.rejects(createOrderService(userId, { paymentMethod: 'cod' }), { statusCode: 503 });
+  assert.equal(cartLookup.mock.callCount(), 0);
 });
