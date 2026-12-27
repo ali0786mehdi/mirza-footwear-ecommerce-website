@@ -45,7 +45,7 @@ const CartSchema = new Schema<ICart>(
     items: [CartItemSchema],
     totalAmount: { type: Number, default: 0 },
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 // ─── Auto-calculate totalAmount before every save ─────────────────

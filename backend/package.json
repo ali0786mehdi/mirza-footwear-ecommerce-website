@@ -6,7 +6,8 @@
     "test": "npm run build && node --test test/*.test.cjs",
     "dev": "nodemon",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "test:integration": "npm run build && node --test test/integration/*.test.cjs"
   },
   "keywords": [],
   "author": "",

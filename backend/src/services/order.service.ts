@@ -1,9 +1,8 @@
-import mongoose, { SortOrder } from "mongoose";
+import mongoose, { ClientSession, SortOrder } from "mongoose";
 import Order, { IOrder, OrderStatus } from "../models/Order.model";
 import Cart from "../models/Cart.model";
 import Product from "../models/Product.model";
 import Coupon from "../models/Coupon.model";
-import { clearCartService } from "./cart.service";
 import { CreateOrderInput } from "../validators/order.validator";
 import { MAX_CART_QUANTITY, isValidCartQuantity } from "../utils/cartQuantity";
 
@@ -19,120 +18,153 @@ const GST_RATE = 0.18;              // 18% GST
 const FREE_SHIPPING_THRESHOLD = 999; // free shipping above ₹999
 const SHIPPING_CHARGE = 99;          // ₹99 below threshold
 
+// The driver retries transient write conflicts and ambiguous commits. Every
+// operation in the callback must be awaited sequentially on the same session;
+// no external/payment side effects are permitted inside a retried callback.
+const inOrderTransaction = async <T>(
+  operation: (session: ClientSession) => Promise<T>
+): Promise<T> => {
+  try {
+    return await mongoose.connection.transaction(operation, {
+      readPreference: "primary",
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+    });
+  } catch (error) {
+    // Standalone MongoDB cannot run multi-document transactions. Fail closed
+    // instead of silently reverting to inconsistent, non-transactional writes.
+    if (typeof error === "object" && error !== null && "code" in error && error.code === 20) {
+      throw createError("Order operations require a MongoDB replica set or sharded cluster", 503);
+    }
+    if (error instanceof mongoose.Error.VersionError) {
+      throw createError("The cart or order changed. Refresh and try again", 409);
+    }
+    throw error;
+  }
+};
+
+type StockLine = { product: mongoose.Types.ObjectId; size: number; quantity: number; name: string };
+
+const changeStock = async (
+  line: StockLine,
+  reserve: boolean,
+  session: ClientSession
+): Promise<void> => {
+  const delta = reserve ? -line.quantity : line.quantity;
+  if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
+    throw createError("Invalid historical stock quantity; manual reconciliation required", 409);
+  }
+
+  // $elemMatch ties the requested size and available stock to the SAME array
+  // element. Reject ambiguous legacy products with duplicate size entries.
+  // The pipeline updates the size and recalculates totalStock from the new
+  // array in one write, including products with stale historical totals.
+  const result = await Product.updateOne(
+    {
+      _id: line.product,
+      ...(reserve ? { isActive: true } : {}),
+      sizes: { $elemMatch: { size: line.size, ...(reserve ? { stock: { $gte: line.quantity } } : {}) } },
+      $expr: {
+        $eq: [
+          { $size: { $filter: {
+            input: { $ifNull: ["$sizes", []] },
+            as: "entry",
+            cond: { $eq: ["$$entry.size", line.size] },
+          } } },
+          1,
+        ],
+      },
+    },
+    [
+      { $set: {
+        sizes: { $map: {
+          input: "$sizes",
+          as: "entry",
+          in: { $cond: [
+            { $eq: ["$$entry.size", line.size] },
+            { $mergeObjects: ["$$entry", { stock: { $add: ["$$entry.stock", delta] } }] },
+            "$$entry",
+          ] },
+        } },
+      } },
+      { $set: { totalStock: { $sum: "$sizes.stock" } } },
+    ],
+    { session, updatePipeline: true }
+  );
+  if (result.matchedCount !== 1) {
+    throw createError(
+      reserve
+        ? `Stock unavailable for "${line.name}" in size ${line.size}. Refresh your cart`
+        : `Cannot restore stock for "${line.name}" in size ${line.size}. Manual reconciliation required`,
+      409
+    );
+  }
+};
+
+const orderedStockLines = <T extends StockLine>(lines: T[]): T[] =>
+  [...lines].sort((a, b) => String(a.product).localeCompare(String(b.product)) || a.size - b.size);
+
 // ─── CREATE ORDER ─────────────────────────────────────────────────
 export const createOrderService = async (
   userId: string,
   data: CreateOrderInput
-): Promise<IOrder> => {
+): Promise<IOrder> => inOrderTransaction(async session => {
   const { shippingAddress, paymentMethod, couponCode, notes } = data;
 
-  // ── STEP 1: Fetch user's cart ──────────────────────────────────
-  const cart = await Cart.findOne({ user: userId }).populate(
-    "items.product"
-  );
-
+  const cart = await Cart.findOne({ user: userId }).session(session);
   if (!cart || cart.items.length === 0) {
-    throw createError(
-      "Your cart is empty. Add items before placing an order",
-      400
-    );
+    throw createError("Your cart is empty. Add items before placing an order", 400);
   }
 
-  // ── STEP 2: Validate ALL products and stock BEFORE touching DB ──
-  // We check everything first. If size 9 is out of stock,
-  // we do NOT deduct size 8 stock. All or nothing.
-  const validationErrors: string[] = [];
-
-  for (const cartItem of cart.items) {
-    if (!isValidCartQuantity(cartItem.quantity)) {
-      validationErrors.push(
-        `Product "${cartItem.name}" must have a whole-number quantity between 1 and ${MAX_CART_QUANTITY}`
-      );
-      continue;
-    }
-    const product = await Product.findById(cartItem.product);
-
-    if (!product) {
-      validationErrors.push(
-        `Product "${cartItem.name}" is no longer available`
-      );
-      continue;
-    }
-
-    if (!product.isActive) {
-      validationErrors.push(
-        `Product "${product.name}" has been discontinued`
-      );
-      continue;
-    }
-
-    const sizeEntry = product.sizes.find((s) => s.size === cartItem.size);
-
-    if (!sizeEntry) {
-      validationErrors.push(
-        `Size ${cartItem.size} is no longer available for "${product.name}"`
-      );
-      continue;
-    }
-
-    if (sizeEntry.stock < cartItem.quantity) {
-      validationErrors.push(
-        `Only ${sizeEntry.stock} pairs available in size ${cartItem.size} for "${product.name}". You requested ${cartItem.quantity}`
+  // Preserve the committed cart price snapshots; validate legacy cart rows
+  // before making any changes. Each SKU may appear only once.
+  const seen = new Set<string>();
+  const orderItems = cart.items.map(item => {
+    if (!isValidCartQuantity(item.quantity)) {
+      throw createError(
+        `Product "${item.name}" must have a whole-number quantity between 1 and ${MAX_CART_QUANTITY}`,
+        400
       );
     }
-  }
-
-  // If any validation failed, throw ALL errors at once
-  // Customer sees all problems in one response, not one at a time
-  if (validationErrors.length > 0) {
-    const error = new Error(validationErrors.join(" | ")) as Error & {
-      statusCode: number;
+    if (!Number.isFinite(item.price) || item.price < 0) {
+      throw createError("Invalid cart price. Remove and re-add the item", 400);
+    }
+    const key = `${item.product}:${item.size}`;
+    if (seen.has(key)) {
+      throw createError("Duplicate cart items. Remove and re-add the items", 400);
+    }
+    seen.add(key);
+    return {
+      product: item.product,
+      name: item.name,
+      image: item.image,
+      size: item.size,
+      quantity: item.quantity,
+      price: item.price,
     };
-    error.statusCode = 400;
-    throw error;
-  }
-
-  // ── STEP 3: Calculate itemsTotal ──────────────────────────────
-  // Use the price stored in cart (snapshot) not current product price
-  const itemsTotal = cart.items.reduce(
-    (sum, item) => sum + item.price * item.quantity,
-    0
-  );
-
-  // ── STEP 4: Calculate shipping charge ────────────────────────
-  const shippingCharge = itemsTotal >= FREE_SHIPPING_THRESHOLD
-    ? 0
-    : SHIPPING_CHARGE;
-
-  // ── STEP 5: Calculate GST tax ─────────────────────────────────
-  // GST is applied on itemsTotal only, not on shipping
+  });
+  const itemsTotal = orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const shippingCharge = itemsTotal >= FREE_SHIPPING_THRESHOLD ? 0 : SHIPPING_CHARGE;
   const taxAmount = Math.round(itemsTotal * GST_RATE);
 
-  // ── STEP 6: Validate and apply coupon if provided ─────────────
+  // Claim the exact cart snapshot before reserving scarce stock. A competing
+  // checkout/cart mutation conflicts, and a retry sees the current cart.
+  // This clear is invisible until commit and rolls back on any later failure.
+  cart.items = [];
+  cart.totalAmount = 0;
+  await cart.save({ session });
+
   let discountAmount = 0;
   let validatedCouponCode: string | undefined;
-
   if (couponCode) {
-    const coupon = await Coupon.findOne({
-      code: couponCode.toUpperCase(),
-    });
-
-    if (!coupon) {
-      throw createError(`Coupon "${couponCode}" does not exist`, 404);
-    }
-
-    if (!coupon.isActive) {
-      throw createError("This coupon is no longer active", 400);
-    }
-
-    if (new Date() > coupon.expiresAt) {
-      throw createError("This coupon has expired", 400);
-    }
-
+    const now = new Date();
+    const coupon = await Coupon.findOne({ code: couponCode.trim().toUpperCase() }).session(session);
+    if (!coupon) throw createError(`Coupon "${couponCode}" does not exist`, 404);
+    if (!coupon.isActive) throw createError("This coupon is no longer active", 400);
+    if (coupon.expiresAt <= now) throw createError("This coupon has expired", 400);
     if (coupon.usedCount >= coupon.usageLimit) {
-      throw createError("This coupon has reached its usage limit", 400);
+      throw createError("This coupon has reached its usage limit", 409);
     }
-
     if (itemsTotal < coupon.minOrderAmount) {
       throw createError(
         `This coupon requires a minimum order of ₹${coupon.minOrderAmount}. Your order total is ₹${itemsTotal}`,
@@ -140,66 +172,36 @@ export const createOrderService = async (
       );
     }
 
-    // Calculate discount
-    if (coupon.discountType === "percentage") {
-      discountAmount = Math.round(itemsTotal * (coupon.discountValue / 100));
-      // Apply max discount cap if set
-      if (
-        coupon.maxDiscountAmount &&
-        discountAmount > coupon.maxDiscountAmount
-      ) {
-        discountAmount = coupon.maxDiscountAmount;
-      }
-    } else {
-      // Fixed discount
-      discountAmount = coupon.discountValue;
+    discountAmount = coupon.discountType === "percentage"
+      ? Math.round(itemsTotal * (coupon.discountValue / 100))
+      : coupon.discountValue;
+    if (coupon.discountType === "percentage" && coupon.maxDiscountAmount) {
+      discountAmount = Math.min(discountAmount, coupon.maxDiscountAmount);
     }
+    discountAmount = Math.max(0, Math.min(discountAmount, itemsTotal));
 
-    // Discount cannot exceed itemsTotal
-    if (discountAmount > itemsTotal) {
-      discountAmount = itemsTotal;
+    // Check the constraint again in the write, not only in the snapshot.
+    const reservation = await Coupon.updateOne(
+      {
+        _id: coupon._id,
+        isActive: true,
+        expiresAt: { $gt: now },
+        $expr: { $lt: ["$usedCount", "$usageLimit"] },
+      },
+      { $inc: { usedCount: 1 } },
+      { session }
+    );
+    if (reservation.matchedCount !== 1) {
+      throw createError("This coupon is no longer available", 409);
     }
-
     validatedCouponCode = coupon.code;
   }
 
-  // ── STEP 7: Calculate final totalAmount ───────────────────────
-  const totalAmount =
-    itemsTotal + shippingCharge + taxAmount - discountAmount;
+  for (const item of orderedStockLines(orderItems)) {
+    await changeStock(item, true, session);
+  }
 
-  // ── STEP 8: Build order items as snapshots ────────────────────
-  // We copy name, image, price FROM the cart snapshot
-  // This means even if product is deleted later,
-  // the order still shows what was ordered
-  const orderItems = cart.items.map((item) => ({
-    product: item.product,
-    name: item.name,
-    image: item.image,
-    size: item.size,
-    quantity: item.quantity,
-    price: item.price,
-  }));
-
-  // ── STEP 9: Deduct stock for each item ────────────────────────
-  // Each increment is atomic, but the earlier stock check and these writes
-  // are separate operations. Concurrent checkouts can still race.
-  await Promise.all(
-    cart.items.map((item) =>
-      Product.findOneAndUpdate(
-        {
-          _id: item.product,
-          "sizes.size": item.size,
-        },
-        {
-          $inc: { "sizes.$.stock": -item.quantity },
-        }
-      )
-    )
-  );
-
-  // ── STEP 10: Create the order ─────────────────────────────────
-  // orderNumber is auto-generated in Order.model.ts validation hook
-  const order = await Order.create({
+  const order = new Order({
     user: new mongoose.Types.ObjectId(userId),
     items: orderItems,
     shippingAddress,
@@ -207,29 +209,16 @@ export const createOrderService = async (
     shippingCharge,
     taxAmount,
     discountAmount,
-    totalAmount,
+    totalAmount: itemsTotal + shippingCharge + taxAmount - discountAmount,
     couponCode: validatedCouponCode,
     paymentMethod,
     paymentStatus: "pending",
     orderStatus: "pending",
     notes,
   });
-
-  // ── STEP 11: Increment coupon usage count ─────────────────────
-  // Only done AFTER order is created successfully
-  if (validatedCouponCode) {
-    await Coupon.findOneAndUpdate(
-      { code: validatedCouponCode },
-      { $inc: { usedCount: 1 } }
-    );
-  }
-
-  // ── STEP 12: Clear the cart ───────────────────────────────────
-  // Only done AFTER order is created successfully
-  await clearCartService(userId);
-
+  await order.save({ session });
   return order;
-};
+});
 
 // ─── GET MY ORDERS (customer) ─────────────────────────────────────
 export const getMyOrdersService = async (
@@ -283,50 +272,10 @@ export const getOrderByIdService = async (
 };
 
 // ─── CANCEL ORDER (customer) ──────────────────────────────────────
-// Customer can only cancel if order is still pending or confirmed
-// Once processing/shipped, cancellation must go through admin
 export const cancelOrderService = async (
   orderId: string,
   userId: string
-): Promise<IOrder> => {
-  const order = await Order.findById(orderId);
-
-  if (!order) {
-    throw createError("Order not found", 404);
-  }
-
-  if (order.user.toString() !== userId) {
-    throw createError("Access denied. This order does not belong to you", 403);
-  }
-
-  const cancellableStatuses: OrderStatus[] = ["pending", "confirmed"];
-  if (!cancellableStatuses.includes(order.orderStatus)) {
-    throw createError(
-      `Order cannot be cancelled. Current status is "${order.orderStatus}". Contact support for help`,
-      400
-    );
-  }
-
-  // Restore stock for each item when order is cancelled
-  await Promise.all(
-    order.items.map((item) =>
-      Product.findOneAndUpdate(
-        {
-          _id: item.product,
-          "sizes.size": item.size,
-        },
-        {
-          $inc: { "sizes.$.stock": item.quantity }, // add back
-        }
-      )
-    )
-  );
-
-  order.orderStatus = "cancelled";
-  await order.save();
-
-  return order;
-};
+): Promise<IOrder> => transitionOrder(orderId, "cancelled", undefined, userId);
 
 // ─── GET ALL ORDERS (admin) ───────────────────────────────────────
 export const getAllOrdersService = async (
@@ -364,66 +313,68 @@ export const getAllOrdersService = async (
   };
 };
 
-// ─── UPDATE ORDER STATUS (admin) ──────────────────────────────────
+// ─── ORDER TRANSITIONS (customer and admin share the cancellation path) ─
+const statusFlow: Record<OrderStatus, OrderStatus[]> = {
+  pending: ["confirmed", "cancelled"],
+  confirmed: ["processing", "cancelled"],
+  processing: ["shipped", "cancelled"],
+  shipped: ["delivered"],
+  delivered: ["refunded"],
+  cancelled: [],
+  refunded: [],
+};
+
+const transitionOrder = async (
+  orderId: string,
+  nextStatus: OrderStatus,
+  trackingNumber?: string,
+  customerId?: string
+): Promise<IOrder> => inOrderTransaction(async session => {
+  const order = await Order.findById(orderId).session(session);
+  if (!order) throw createError("Order not found", 404);
+
+  if (customerId !== undefined && order.user.toString() !== customerId) {
+    throw createError("Access denied. This order does not belong to you", 403);
+  }
+  // Idempotent cancellation: a retry returns the already-cancelled order
+  // and must never restore the same stock twice.
+  if (nextStatus === "cancelled" && order.orderStatus === "cancelled") return order;
+
+  if (customerId !== undefined && !["pending", "confirmed"].includes(order.orderStatus)) {
+    throw createError(
+      `Order cannot be cancelled. Current status is "${order.orderStatus}". Contact support for help`,
+      400
+    );
+  }
+  if (!statusFlow[order.orderStatus]?.includes(nextStatus)) {
+    throw createError(`Cannot change status from "${order.orderStatus}" to "${nextStatus}"`, 400);
+  }
+
+  order.orderStatus = nextStatus;
+  if (nextStatus === "delivered") {
+    order.deliveredAt = new Date();
+    if (order.paymentMethod === "cod") order.paymentStatus = "paid";
+  }
+  if (trackingNumber) order.trackingNumber = trackingNumber;
+
+  // Acquire the order write before restocking. Concurrent status changes
+  // conflict with this write and must re-read the status on retry.
+  await order.save({ session });
+  if (nextStatus === "cancelled") {
+    for (const item of orderedStockLines(order.items)) {
+      await changeStock(item, false, session);
+    }
+    // Coupon usage counts completed checkouts, as before. Cancelling an
+    // order does not recycle the redemption or imply a payment refund.
+  }
+  return order;
+});
+
 export const updateOrderStatusService = async (
   orderId: string,
   orderStatus: OrderStatus,
   trackingNumber?: string
-): Promise<IOrder> => {
-  const order = await Order.findById(orderId);
-
-  if (!order) {
-    throw createError("Order not found", 404);
-  }
-
-  // Prevent invalid status transitions
-  // e.g. you cannot go from "delivered" back to "pending"
-  const statusFlow: Record<string, OrderStatus[]> = {
-    pending: ["confirmed", "cancelled"],
-    confirmed: ["processing", "cancelled"],
-    processing: ["shipped", "cancelled"],
-    shipped: ["delivered"],
-    delivered: ["refunded"],
-    cancelled: [],   // terminal state
-    refunded: [],    // terminal state
-  };
-
-  const allowedNext = statusFlow[order.orderStatus] || [];
-  if (!allowedNext.includes(orderStatus)) {
-    throw createError(
-      `Cannot change status from "${order.orderStatus}" to "${orderStatus}"`,
-      400
-    );
-  }
-
-  order.orderStatus = orderStatus;
-
-  // Set deliveredAt timestamp when marked as delivered
-  if (orderStatus === "delivered") {
-    order.deliveredAt = new Date();
-    if (order.paymentMethod === "cod") order.paymentStatus = "paid";
-  }
-
-  // Set tracking number if provided
-  if (trackingNumber) {
-    order.trackingNumber = trackingNumber;
-  }
-
-  // Restore stock if order is cancelled by admin
-  if (orderStatus === "cancelled") {
-    await Promise.all(
-      order.items.map((item) =>
-        Product.findOneAndUpdate(
-          { _id: item.product, "sizes.size": item.size },
-          { $inc: { "sizes.$.stock": item.quantity } }
-        )
-      )
-    );
-  }
-
-  await order.save();
-  return order;
-};
+): Promise<IOrder> => transitionOrder(orderId, orderStatus, trackingNumber);
 
 // ─── GET ORDER STATS (admin dashboard) ───────────────────────────
 export const getOrderStatsService = async (): Promise<{

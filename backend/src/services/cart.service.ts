@@ -10,6 +10,20 @@ const createError = (message: string, statusCode: number): Error => {
   return error;
 };
 
+// A cart is a versioned snapshot. Do not let a stale edit overwrite a
+// checkout's committed cart clear (or another concurrent edit).
+const saveCart = async (cart: ICart): Promise<void> => {
+  try {
+    await cart.save();
+  } catch (error) {
+    if (error instanceof mongoose.Error.VersionError ||
+        (typeof error === "object" && error !== null && "code" in error && error.code === 11000)) {
+      throw createError("Your cart changed. Refresh and try again", 409);
+    }
+    throw error;
+  }
+};
+
 // ─── GET CART ─────────────────────────────────────────────────────
 // Fetches the cart and populates product details for each item.
 // If the user has no cart yet, returns an empty cart structure
@@ -119,7 +133,7 @@ export const addToCartService = async (
   }
 
   // ── 6. Save — pre-save hook auto-calculates totalAmount ────────
-  await cart.save();
+  await saveCart(cart);
 
   // ── 7. Return populated cart ───────────────────────────────────
   const populatedCart = await Cart.findById(cart._id).populate(
@@ -181,7 +195,7 @@ export const updateCartItemService = async (
   cart.items[itemIndex].quantity = quantity;
 
   // Save — pre-save hook recalculates totalAmount automatically
-  await cart.save();
+  await saveCart(cart);
 
   const populatedCart = await Cart.findById(cart._id).populate(
     "items.product",
@@ -216,7 +230,7 @@ export const removeCartItemService = async (
   cart.items.splice(itemIndex, 1);
 
   // Save — pre-save hook recalculates totalAmount
-  await cart.save();
+  await saveCart(cart);
 
   const populatedCart = await Cart.findById(cart._id).populate(
     "items.product",
@@ -240,7 +254,7 @@ export const clearCartService = async (userId: string): Promise<void> => {
 
   cart.items = [];
   cart.totalAmount = 0;
-  await cart.save();
+  await saveCart(cart);
 };
 
 // ─── GET CART ITEM COUNT ──────────────────────────────────────────
